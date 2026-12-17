@@ -24,7 +24,7 @@ Checked against 25 saved GATK 4.5.0.0 runs with 1 to 22 settings changed: same v
 ```
 python3 scorer/quick_score.py ROUND_FOLDER --ref reference.fa calls.vcf.gz
 ```
-`ROUND_FOLDER` holds `round.json`, `truth.vcf.gz` and `mutations.vcf.gz`. Against 2,204 official results it was off by +0.02 on average, and the difference between two configs was off by 0.02 on average (0.19 at worst). Confirm final choices with the official scorer.
+`ROUND_FOLDER` holds `round.json`, `truth.vcf.gz` and `mutations.vcf.gz`. Against 148 official results it was off by 0.003 points on average and 0.044 at worst (the first version: 0.033 and 0.096). Confirm final choices with the official scorer.
 
 ## Build with the GPU PairHMM
 Needs Rust, htslib and the CUDA toolkit; see `docs/building.md`.

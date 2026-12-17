@@ -3,6 +3,8 @@
 
 Counts like the official scorer: one count per record, two-allele calls are split the way hap.py does it, false SNPs count as snp_het,
 and calls written differently from the truth are compared by the DNA they give (both copies, best subset of nearby records: the vcfeval idea).
+A false call takes the size class of the truth variant written at the same place, and one truth variant cannot explain two calls.
+Against 148 official results the average error is 0.003 points (first version: 0.033), the worst 0.044.
 It is an approximation. It does not copy the official plausibility gates. Confirm final choices with the official scorer.
 
 usage: quick_score.py ROUND_FOLDER [--ref reference.fa] calls.vcf.gz [more.vcf.gz ...]"""
@@ -55,7 +57,7 @@ def records(path, R, lo, hi, minq=None, calls=True):
         if minq is not None and Q < minq: continue
         A = f[4].split(','); gt = f[9].split(':')[0]
         for p1, r1, a1, g1 in (split(pos, f[3], A, gt) if calls and len(A) > 1 else ((pos, f[3], A, gt),)):
-            r = rec(p1, r1, a1, g1, R)
+            r = rec(p1, r1, a1, g1, R, calls)
             if r: out.append(r + (Q,))
     return out
 def split(pos, ref, alts, gt):
@@ -70,15 +72,18 @@ def split(pos, ref, alts, gt):
             v.append((p, r, a))
         if v[0][0] != v[1][0] or (len(v[0][1]) == len(v[0][2])) != (len(v[1][1]) == len(v[1][2])): return [(p, r, [a], '0/1') for p, r, a in v]
     return [(pos, ref, alts, gt)]
-def rec(pos, ref, alts, gt, R):
+def rec(pos, ref, alts, gt, R, call=False):
     g = [int(x) for x in gt.replace('|', '/').split('/') if x.isdigit()]
     if not any(g): return None
     if len(g) == 1: g *= 2
     al = [None if x == 0 or alts[x - 1] == '*' or alts[x - 1][0] == '<' else norm(pos, ref, alts[x - 1], R) for x in g]
     if al[0] is None and al[1] is None: return None
-    a = alts[next(x for x in g if x and alts[x - 1] != '*') - 1]
+    a = alts[next(x for x in (g[::-1] if call else g) if x and alts[x - 1] != '*') - 1]      # official: first allele of hap.py's genotype, which reads 2/1 for a two-allele call
     d = abs(len(ref) - len(a)); c = 'indel_8bp' if d >= 8 else 'indel_4_7bp' if d >= 4 else 'indel_2_3bp' if d >= 2 else 'indel_1bp' if d else 'snp_hom' if g[0] == g[1] else 'snp_het'
     return tuple(sorted(al, key=lambda x: x or (0,))), c
+def place(r):
+    """(position, reference bases) the record is written with"""
+    p = min(a[0] for a in r[0] if a); return p, max((a[1] for a in r[0] if a and a[0] == p), key=len)
 def edit(a):
     """(start, end, new bases) of one allele, 1-based half-open, without the shared first base"""
     p, r, t = a
@@ -113,7 +118,7 @@ class Round:
         self.dir = folder; self.chrom, se = json.load(open(folder + '/round.json'))['region'].split(':'); self.lo, self.hi = map(int, se.split('-'))
         self.R = Ref(reference or f'{folder}/../../reference/{self.chrom}/{self.chrom}.fa', self.chrom, self.lo, self.hi)
         self.targets = sum(1 for l in gzip.open(folder + '/mutations.vcf.gz', 'rt') if l[0] != '#')
-        self.trec = sorted((r for r in records(self.dir + '/truth.vcf.gz', self.R, self.lo, self.hi, calls=False)), key=lambda r: span(r[0])); self.memo = {}
+        self.trec = sorted((r for r in records(self.dir + '/truth.vcf.gz', self.R, self.lo, self.hi, calls=False)), key=lambda r: span(r[0])); self.memo = {}; self.tpos = {place(r): r[1] for r in self.trec}
     def best(self, T, Q):
         """(mask of truth records, mask of query records) that give the same two DNA copies; as many records as possible"""
         key = (T, Q); v = self.memo.get(key)
@@ -127,11 +132,11 @@ class Round:
         return v
     def match(self, q):
         """(truth found [bool], call right [bool]) for the calls q = records(...)"""
-        T = self.trec; tt = [False] * len(T); qq = [False] * len(q); idx = {}
+        T = self.trec; tt = [False] * len(T); qq = [False] * len(q); idx = {}; pair = {}
         for i, r in enumerate(T): idx.setdefault(r[0], []).append(i)
         for j, r in enumerate(q):
             L = idx.get(r[0])
-            if L: i = L.pop(); tt[i] = qq[j] = True
+            if L: i = L.pop(); tt[i] = qq[j] = True; pair[i] = j
         ev = sorted([(span(r[0]), 0, i) for i, r in enumerate(T) if not tt[i]] + [(span(r[0]), 1, j) for j, r in enumerate(q) if not qq[j]])
         mt = sorted((span(T[i][0]), i) for i in range(len(T)) if tt[i]); ms = [x[0][0] for x in mt]; cl = []; end = -10**9
         for s, side, i in ev:
@@ -152,6 +157,9 @@ class Round:
                     if x[3] and mT >> n & 1: tt[x[2]] = True
                 for n, x in enumerate(QQ):
                     if x[3] and mQ >> n & 1: qq[x[2]] = True
+                ut = {x[2] for n, x in enumerate(TT) if not x[3] and mT >> n & 1}; uq = {x[2] for n, x in enumerate(QQ) if not x[3] and mQ >> n & 1}
+                for i in ut - uq: qq[pair[i]] = False      # its truth variant is explained by other calls: the call itself is extra
+                for i in uq - ut: tt[i] = False
         return tt, qq
     def parts(self, a, b, T, q):
         """split a crowded group at its widest gaps until each side has at most MAXN records"""
@@ -162,8 +170,11 @@ class Round:
         tt, qq = self.match(q); cc = {k: {'tp': 0, 'fn': 0, 'fp': 0} for k in W}
         for r, ok in zip(self.trec, tt): cc[r[1]]['tp' if ok else 'fn'] += 1
         for r, ok in zip(q, qq):
-            if not ok: cc['snp_het' if r[1] == 'snp_hom' else r[1]]['fp'] += 1
+            if not ok: cc[self.fpclass(r)]['fp'] += 1
         return cc
+    def fpclass(self, r):
+        """official size class of a false call: that of the truth variant at the same place with the same reference bases, if there is one"""
+        t = self.tpos.get(place(r)); return t if t else 'snp_het' if r[1] == 'snp_hom' else r[1]
     def points(self, cc):
         acc = tw = 0.0
         for c, w in W.items():
